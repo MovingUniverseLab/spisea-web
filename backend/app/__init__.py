@@ -1,0 +1,1 @@
+"""SPISEA web API (FastAPI)."""
