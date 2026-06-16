@@ -22,11 +22,13 @@ from app.models import (
     ClusterFitsBatchRequest,
     ClusterRequest,
     ClusterResponse,
+    EvoModel,
     IsochroneCmdRequest,
     MetaResponse,
 )
 
 _executor = ThreadPoolExecutor(max_workers=2)
+_COSMIC_TIMEOUT_SEC = 900.0
 
 app = FastAPI(title="SPISEA Web", version="0.1.0")
 
@@ -50,6 +52,13 @@ async def _run_cpu_bound(fn, timeout_sec: float):
         raise HTTPException(status_code=504, detail="Request timed out")
 
 
+def _cluster_timeout_sec(req: ClusterRequest) -> float:
+    """COSMIC binary evolution can be slow; always allow it 15 minutes."""
+    if req.isochrone.evo_model == EvoModel.cosmic:
+        return max(req.timeout_sec, _COSMIC_TIMEOUT_SEC)
+    return req.timeout_sec
+
+
 @app.get("/api/meta", response_model=MetaResponse)
 def get_meta():
     from app.models import AtmFunc, EvoModel, IfmrKind, ImfPreset, MultiplicityKind, RedLaw
@@ -69,7 +78,7 @@ def get_meta():
 async def post_cluster(req: ClusterRequest):
     fn = functools.partial(build_cluster_response, req, None)
     try:
-        return await _run_cpu_bound(fn, req.timeout_sec)
+        return await _run_cpu_bound(fn, _cluster_timeout_sec(req))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # pragma: no cover - passthrough for runtime debugging
@@ -80,7 +89,7 @@ async def post_cluster(req: ClusterRequest):
 async def post_cluster_fits(req: ClusterRequest):
     fn = functools.partial(build_cluster_tables_fits_zip, req, None)
     try:
-        payload = await _run_cpu_bound(fn, req.timeout_sec)
+        payload = await _run_cpu_bound(fn, _cluster_timeout_sec(req))
         return Response(
             content=payload,
             media_type="application/zip",
@@ -96,7 +105,7 @@ async def post_cluster_fits(req: ClusterRequest):
 
 @app.post("/api/cluster-fits-batch")
 async def post_cluster_fits_batch(req: ClusterFitsBatchRequest):
-    timeout_sec = max((r.timeout_sec for r in req.requests), default=120.0)
+    timeout_sec = max((_cluster_timeout_sec(r) for r in req.requests), default=120.0)
     fn = functools.partial(build_cluster_tables_fits_batch_zip, req, None)
     try:
         payload = await _run_cpu_bound(fn, timeout_sec)

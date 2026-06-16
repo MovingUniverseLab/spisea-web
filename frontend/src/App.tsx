@@ -309,10 +309,16 @@ type ScenarioValues = {
   imf_mass_limits: number[];
   imf_powers: number[];
   imf_variant: number;
+  cosmic_params: Record<string, unknown>;
 };
 
+type ScenarioSweepScalarKey = Exclude<
+  keyof ScenarioValues,
+  "cosmic_params" | "imf_mass_limits" | "imf_powers"
+>;
+
 type SweepDim = {
-  key: keyof ScenarioValues;
+  key: ScenarioSweepScalarKey | `cosmic_params.${string}`;
   short: string;
   values: (number | null)[]; // null only for seed
 };
@@ -357,6 +363,16 @@ function coerceSeedList(raw: string, fallback: number | null): (number | null)[]
   throw new Error(`Invalid seed: "${raw}"`);
 }
 
+function coerceBseScalarList(raw: string, fallback: number, param: BseParam): number[] {
+  const t = raw.trim();
+  const values = t ? parseNumericSweepList(t) : [fallback];
+  if (!values.length) {
+    throw new Error(`Invalid COSMIC parameter ${param.key}: "${raw}"`);
+  }
+  const normalized = values.length >= 2 ? [...values].sort((a, b) => a - b) : values;
+  return param.type === "int" ? normalized.map((v) => Math.round(v)) : normalized;
+}
+
 /** Matches `IfmrKind` in `web/backend/app/models.py` when `/meta` is not yet loaded. */
 const IFMR_KIND_FALLBACK = ["none", "raithel18", "spera15", "n20_sukhbold"] as const;
 
@@ -373,6 +389,201 @@ function ifmrSelectOptions(meta: Meta | null): { value: string; label: string }[
     value,
     label: IFMR_KIND_LABELS[value] ?? value,
   }));
+}
+
+/** Friendly display labels for evolution-model and atmosphere enum values. */
+const EVO_MODEL_LABELS: Record<string, string> = {
+  mistv1: "MISTv1",
+  merged_baraffe_pisa_ekstrom_parsec: "Merged: Baraffe+Pisa+Ekstrom+Parsec",
+  merged_pisa_ekstrom_parsec: "Merged: Pisa+Ekstrom+Parsec",
+  cosmic: "COSMIC (binary evolution)",
+};
+
+const ATM_FUNC_LABELS: Record<string, string> = {
+  merged: "Merged",
+  merged_bb_supplement: "Merged + blackbody supplement",
+  castelli: "Castelli+04",
+  phoenixv16: "PHOENIX v16",
+  btsettl_2015: "BT-Settl 2015",
+};
+
+/**
+ * COSMIC BSEDict parameters, grouped for the UI.
+ *
+ * Field keys and defaults mirror `BSEDictParams` in `backend/app/models.py`
+ * (which in turn mirrors `spisea.evolution.COSMIC` defaults).
+ */
+type BseParam = { key: string; label: string; type: "int" | "float"; def: number };
+type BseGroup = { title: string; params: BseParam[] };
+
+const BSEDICT_GROUPS: BseGroup[] = [
+  {
+    title: "Winds & mass loss",
+    params: [
+      { key: "neta", label: "neta (Reimers coeff)", type: "float", def: 0.5 },
+      { key: "bwind", label: "bwind (binary wind)", type: "float", def: 0.0 },
+      { key: "hewind", label: "hewind (He-star wind)", type: "float", def: 0.5 },
+      { key: "windflag", label: "windflag (wind prescription)", type: "int", def: 3 },
+      { key: "eddlimflag", label: "eddlimflag", type: "int", def: 0 },
+      { key: "beta", label: "beta (wind velocity factor)", type: "float", def: 0.125 },
+      { key: "xi", label: "xi (wind accretion eff)", type: "float", def: 0.5 },
+      { key: "acc2", label: "acc2 (Bondi-Hoyle factor)", type: "float", def: 1.5 },
+      { key: "LBV_flag", label: "LBV_flag", type: "int", def: 1 },
+    ],
+  },
+  {
+    title: "Common envelope",
+    params: [
+      { key: "lambdaf", label: "lambdaf (binding energy)", type: "float", def: 0.0 },
+      { key: "ceflag", label: "ceflag", type: "int", def: 1 },
+      { key: "cekickflag", label: "cekickflag", type: "int", def: 2 },
+      { key: "cemergeflag", label: "cemergeflag", type: "int", def: 1 },
+      { key: "cehestarflag", label: "cehestarflag", type: "int", def: 0 },
+      { key: "qcflag", label: "qcflag (crit mass ratio)", type: "int", def: 5 },
+    ],
+  },
+  {
+    title: "Tides, rotation & magnetic braking",
+    params: [
+      { key: "tflag", label: "tflag (tidal circularisation)", type: "int", def: 1 },
+      { key: "ST_tide", label: "ST_tide", type: "int", def: 1 },
+      { key: "htpmb", label: "htpmb (magnetic braking)", type: "int", def: 1 },
+      { key: "ST_cr", label: "ST_cr", type: "int", def: 1 },
+      { key: "bdecayfac", label: "bdecayfac (B-field decay)", type: "int", def: 1 },
+      { key: "bconst", label: "bconst (B-field decay time)", type: "float", def: 3000 },
+      { key: "ck", label: "ck (B-field decay mass)", type: "float", def: 1000 },
+    ],
+  },
+  {
+    title: "Supernovae, remnants & natal kicks",
+    params: [
+      { key: "remnantflag", label: "remnantflag (remnant masses)", type: "int", def: 4 },
+      { key: "mxns", label: "mxns (max NS mass)", type: "float", def: 3.0 },
+      { key: "pisn", label: "pisn (pair-instability SN)", type: "float", def: -2 },
+      { key: "eddfac", label: "eddfac (Eddington limit)", type: "float", def: 10 },
+      { key: "gamma", label: "gamma (ang. mom. loss)", type: "float", def: -2.0 },
+      { key: "sigma", label: "sigma (CCSN kick, km/s)", type: "float", def: 265.0 },
+      { key: "bhflag", label: "bhflag (BH kick)", type: "int", def: 1 },
+      { key: "bhsigmafrac", label: "bhsigmafrac", type: "float", def: 1.0 },
+      { key: "polar_kick_angle", label: "polar_kick_angle (deg)", type: "float", def: 90 },
+      { key: "ecsn", label: "ecsn (ECSN max core)", type: "float", def: 2.25 },
+      { key: "ecsn_mlow", label: "ecsn_mlow (ECSN min core)", type: "float", def: 1.6 },
+      { key: "aic", label: "aic (AIC ECSN kick)", type: "int", def: 1 },
+      { key: "ussn", label: "ussn (ultra-stripped SN)", type: "int", def: 1 },
+      { key: "sigmadiv", label: "sigmadiv (ECSN kick, km/s)", type: "float", def: -20.0 },
+      { key: "bhspinflag", label: "bhspinflag", type: "int", def: 0 },
+      { key: "bhspinmag", label: "bhspinmag", type: "float", def: 0.0 },
+      { key: "rembar_massloss", label: "rembar_massloss", type: "float", def: 0.5 },
+      { key: "ppi_co_shift", label: "ppi_co_shift", type: "float", def: 0.0 },
+      { key: "ppi_extra_ml", label: "ppi_extra_ml", type: "float", def: 0.0 },
+      { key: "fryer_fmix", label: "fryer_fmix", type: "float", def: 1.0 },
+      { key: "fryer_mass_limit", label: "fryer_mass_limit", type: "int", def: 0 },
+      { key: "fryer_mcrit_nsbh", label: "fryer_mcrit_nsbh", type: "float", def: 5.75 },
+      { key: "mm_mu_ns", label: "mm_mu_ns (MM20 NS kick)", type: "float", def: 400.0 },
+      { key: "mm_mu_bh", label: "mm_mu_bh (MM20 BH kick)", type: "float", def: 200.0 },
+      { key: "maltsev_mode", label: "maltsev_mode", type: "int", def: 0 },
+      { key: "maltsev_fallback", label: "maltsev_fallback", type: "float", def: 0.5 },
+      { key: "maltsev_pf_prob", label: "maltsev_pf_prob", type: "float", def: 0.1 },
+      { key: "kickflag", label: "kickflag", type: "int", def: 5 },
+      { key: "grflag", label: "grflag (GR orbital decay)", type: "int", def: 1 },
+      { key: "bhms_coll_flag", label: "bhms_coll_flag", type: "int", def: 0 },
+    ],
+  },
+  {
+    title: "White dwarfs, novae & accretion",
+    params: [
+      { key: "wdflag", label: "wdflag (WD cooling)", type: "int", def: 1 },
+      { key: "epsnov", label: "epsnov (nova retention)", type: "float", def: 0.001 },
+      { key: "ifflag", label: "ifflag (initial-final WD)", type: "int", def: 1 },
+      { key: "wd_mass_lim", label: "wd_mass_lim", type: "int", def: 1 },
+      { key: "don_lim", label: "don_lim (donor limit)", type: "int", def: -1 },
+      { key: "rtmsflag", label: "rtmsflag", type: "int", def: 0 },
+      { key: "smt_periastron_check", label: "smt_periastron_check", type: "int", def: 0 },
+    ],
+  },
+  {
+    title: "Timesteps, rejuvenation & misc",
+    params: [
+      { key: "pts1", label: "pts1 (timestep MS/HG/HeMS)", type: "float", def: 0.001 },
+      { key: "pts2", label: "pts2 (timestep HG/GB)", type: "float", def: 0.01 },
+      { key: "pts3", label: "pts3 (timestep late)", type: "float", def: 0.02 },
+      { key: "rejuv_fac", label: "rejuv_fac", type: "float", def: 1.0 },
+      { key: "rejuvflag", label: "rejuvflag", type: "int", def: 0 },
+      { key: "zsun", label: "zsun (adopted solar Z)", type: "float", def: 0.02 },
+    ],
+  },
+];
+
+const BSEDICT_SCALAR_PARAMS: BseParam[] = BSEDICT_GROUPS.flatMap((g) => g.params);
+
+/** Array-valued BSEDict params, edited as JSON text. */
+const BSEDICT_ARRAY_DEFAULTS: Record<string, number[] | number[][]> = {
+  alpha1: [1, 1],
+  natal_kick_array: [
+    [-100, -100, -100, -100, 0],
+    [-100, -100, -100, -100, 0],
+  ],
+  acc_lim: [-1, -1],
+  qcrit_array: Array(16).fill(0),
+  fprimc_array: Array(16).fill(2 / 21),
+};
+
+const BSEDICT_ARRAY_PARAMS: { key: string; label: string }[] = [
+  { key: "alpha1", label: "alpha1 (2)" },
+  { key: "natal_kick_array", label: "natal_kick_array (2×5)" },
+  { key: "acc_lim", label: "acc_lim (2)" },
+  { key: "qcrit_array", label: "qcrit_array (16)" },
+  { key: "fprimc_array", label: "fprimc_array (16)" },
+];
+
+function defaultBseDictText(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const p of BSEDICT_SCALAR_PARAMS) out[p.key] = String(p.def);
+  for (const p of BSEDICT_ARRAY_PARAMS) {
+    out[p.key] = JSON.stringify(BSEDICT_ARRAY_DEFAULTS[p.key]);
+  }
+  return out;
+}
+
+/**
+ * Parse the BSEDict text state into a typed object for the API.
+ * Throws a descriptive Error on invalid input.
+ */
+function buildCosmicParams(bse: Record<string, string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const p of BSEDICT_SCALAR_PARAMS) {
+    const raw = (bse[p.key] ?? String(p.def)).trim();
+    const values = coerceBseScalarList(raw, p.def, p);
+    out[p.key] = values[0]!;
+  }
+  for (const p of BSEDICT_ARRAY_PARAMS) {
+    const raw = (bse[p.key] ?? "").trim();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`Invalid COSMIC parameter ${p.key}: expected JSON array, got "${raw}"`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Invalid COSMIC parameter ${p.key}: must be a JSON array`);
+    }
+    if (p.key === "natal_kick_array") {
+      if (
+        parsed.length !== 2 ||
+        !parsed.every((row) => Array.isArray(row) && row.length === 5)
+      ) {
+        throw new Error("natal_kick_array must be a 2×5 array");
+      }
+    } else if (p.key === "alpha1" || p.key === "acc_lim") {
+      if (parsed.length !== 2) {
+        throw new Error(`${p.key} must have length 2`);
+      }
+    } else if (parsed.length !== 16) {
+      throw new Error(`${p.key} must have length 16`);
+    }
+    out[p.key] = parsed;
+  }
+  return out;
 }
 
 type ImfVariant = {
@@ -555,6 +766,11 @@ export default function App() {
   const [evoModel, setEvoModel] = useState("merged_baraffe_pisa_ekstrom_parsec");
   const [redLaw, setRedLaw] = useState("nishiyama09");
   const [atmFunc, setAtmFunc] = useState("merged");
+  const [cosmicAdvOpen, setCosmicAdvOpen] = useState(false);
+  const [cosmicKeepDisrupted, setCosmicKeepDisrupted] = useState(true);
+  const [bseDict, setBseDict] = useState<Record<string, string>>(() =>
+    defaultBseDictText()
+  );
   const [filters, setFilters] = useState<string[]>(["nirc2,J", "nirc2,Kp"]);
   const [filterGroupOpen, setFilterGroupOpen] = useState<Record<string, boolean>>({});
 
@@ -807,6 +1023,27 @@ export default function App() {
     setPowersStr(preset.powers);
   }, []);
 
+  const handleEvoModelChange = useCallback((value: string) => {
+    setEvoModel(value);
+    if (value === "cosmic") {
+      // COSMIC evolves binaries, so it needs a multiplicity model and works
+      // best with the blackbody-supplemented atmospheres (covers compact
+      // remnants). Nudge sensible defaults without clobbering deliberate picks.
+      setMultiplicity((m) => (m === "none" ? "resolved_dk" : m));
+      setAtmFunc((a) => (a === "merged" ? "merged_bb_supplement" : a));
+      setTimeoutSec((t) => {
+        const n = Number(t);
+        return Number.isFinite(n) && n >= 900 ? t : "900";
+      });
+      setCosmicAdvOpen(true);
+    }
+  }, []);
+
+  const resetBseDictDefaults = useCallback(() => {
+    setBseDict(defaultBseDictText());
+    setCosmicKeepDisrupted(true);
+  }, []);
+
   const resetImfDefaults = useCallback(() => {
     applyImfPresetSegments(imfPreset);
   }, [applyImfPresetSegments, imfPreset]);
@@ -844,6 +1081,7 @@ export default function App() {
       seed: seed.trim() === "" ? null : Number(seed),
       max_stars: Number(maxStars),
       timeout_sec: Number(timeoutSec),
+      cosmic_params: evoModel === "cosmic" ? buildCosmicParams(bseDict) : {},
       mf_amp: Number(mfAmp),
       mf_power: Number(mfPower),
       csf_amp: Number(csfAmp),
@@ -871,6 +1109,8 @@ export default function App() {
     seed,
     maxStars,
     timeoutSec,
+    evoModel,
+    bseDict,
     mfAmp,
     mfPower,
     csfAmp,
@@ -906,6 +1146,12 @@ export default function App() {
           evo_model: evoModel,
           red_law: redLaw,
           atm_func: atmFunc,
+          ...(evoModel === "cosmic"
+            ? {
+                cosmic_params: sc.cosmic_params,
+                cosmic_keep_disrupted_companions: cosmicKeepDisrupted,
+              }
+            : {}),
         },
         imf: {
           preset: imfPreset,
@@ -963,6 +1209,8 @@ export default function App() {
       evoModel,
       redLaw,
       atmFunc,
+      bseDict,
+      cosmicKeepDisrupted,
       imfPreset,
       multiplicity,
       companionMax,
@@ -1086,6 +1334,20 @@ export default function App() {
           }
         );
       }
+      if (evoModel === "cosmic") {
+        for (const p of BSEDICT_SCALAR_PARAMS) {
+          const baseValue = base.cosmic_params[p.key];
+          dims.push({
+            key: `cosmic_params.${p.key}` as `cosmic_params.${string}`,
+            short: p.key,
+            values: coerceBseScalarList(
+              bseDict[p.key] ?? String(p.def),
+              typeof baseValue === "number" ? baseValue : p.def,
+              p
+            ),
+          });
+        }
+      }
 
       const valueArrays = dims.map((d) => d.values);
       const tuples = cartesianTuples(valueArrays);
@@ -1099,7 +1361,15 @@ export default function App() {
         const row: ScenarioValues = { ...base };
         dims.forEach((d, i) => {
           const v = tuple[i];
-          (row as Record<string, number | null>)[d.key as string] = v as number | null;
+          const key = String(d.key);
+          if (key.startsWith("cosmic_params.")) {
+            row.cosmic_params = {
+              ...row.cosmic_params,
+              [key.slice("cosmic_params.".length)]: v,
+            };
+          } else {
+            (row as unknown as Record<string, number | null>)[key] = v as number | null;
+          }
         });
         const variantIdx = Math.max(0, Math.min(imfVariants.length - 1, row.imf_variant - 1));
         row.imf_mass_limits = imfVariants[variantIdx]!.massLimits;
@@ -1189,6 +1459,8 @@ export default function App() {
     aSlope2,
     aStdSlope,
     aStdIntercept,
+    evoModel,
+    bseDict,
     multiplicity,
     massLimitsStr,
     powersStr,
@@ -2050,16 +2322,6 @@ export default function App() {
           </>
         )}
         <div className="field">
-          <label>IFMR (initial–final mass relation)</label>
-          <select value={ifmr} onChange={(e) => setIfmr(e.target.value)}>
-            {ifmrOptions.map(({ value, label }) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="field">
           <label>Cluster mass (M☉)</label>
           <input
             value={clusterMass}
@@ -2078,7 +2340,7 @@ export default function App() {
           />
         </div>
         <div className="field">
-          <label>Server timeout (s)</label>
+          <label>Server timeout (s){evoModel === "cosmic" ? " (COSMIC: 900)" : ""}</label>
           <input
             value={timeoutSec}
             onChange={(e) => setTimeoutSec(e.target.value)}
@@ -2150,14 +2412,115 @@ export default function App() {
         <h3>Evolution / reddening</h3>
         <div className="field">
           <label>Evolution model</label>
-          <select value={evoModel} onChange={(e) => setEvoModel(e.target.value)}>
+          <select
+            value={evoModel}
+            onChange={(e) => handleEvoModelChange(e.target.value)}
+          >
             {(meta?.evo_models ?? []).map((p) => (
               <option key={p} value={p}>
-                {p}
+                {EVO_MODEL_LABELS[p] ?? p}
               </option>
             ))}
           </select>
         </div>
+        {evoModel === "cosmic" && (
+          <div className="field">
+            <label style={{ fontWeight: "normal", opacity: 0.85 }}>
+              COSMIC evolves binaries directly, so a multiplicity model is
+              required and the IFMR / unresolved-spectrum options are ignored.
+            </label>
+          </div>
+        )}
+        {evoModel === "cosmic" && (
+          <>
+            <div
+              className="disclosure"
+              role="button"
+              tabIndex={0}
+              onClick={() => setCosmicAdvOpen((o) => !o)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setCosmicAdvOpen((o) => !o);
+                }
+              }}
+            >
+              <div className="disclosure-left">
+                <span className="disclosure-arrow" aria-hidden>
+                  {cosmicAdvOpen ? "▼" : "▶"}
+                </span>
+                <span className="disclosure-title">COSMIC BSEDict parameters</span>
+              </div>
+              <button
+                type="button"
+                className="btn-inline"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  resetBseDictDefaults();
+                }}
+              >
+                Reset defaults
+              </button>
+            </div>
+            {cosmicAdvOpen && (
+              <>
+                <div className="checkbox-row">
+                  <input
+                    id="cosmic-keep-disrupted"
+                    type="checkbox"
+                    checked={cosmicKeepDisrupted}
+                    onChange={(e) => setCosmicKeepDisrupted(e.target.checked)}
+                  />
+                  <label htmlFor="cosmic-keep-disrupted" style={{ margin: 0 }}>
+                    keep_disrupted_companions
+                  </label>
+                </div>
+                <div className="field">
+                  <label style={{ fontWeight: "normal", opacity: 0.85 }}>
+                    Scalar COSMIC fields accept comma or bracket lists for sweeps, e.g. 200, 265, 300.
+                  </label>
+                </div>
+                {BSEDICT_GROUPS.map((group) => (
+                  <div key={group.title}>
+                    <h4 style={{ margin: "0.75rem 0 0.25rem" }}>{group.title}</h4>
+                    {group.params.map((p) => (
+                      <div className="field" key={p.key}>
+                        <label>{p.label}</label>
+                        <input
+                          value={bseDict[p.key] ?? String(p.def)}
+                          onChange={(e) =>
+                            setBseDict((prev) => ({
+                              ...prev,
+                              [p.key]: e.target.value,
+                            }))
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ))}
+                <h4 style={{ margin: "0.75rem 0 0.25rem" }}>Array parameters (JSON)</h4>
+                {BSEDICT_ARRAY_PARAMS.map((p) => (
+                  <div className="field" key={p.key}>
+                    <label>{p.label}</label>
+                    <input
+                      value={
+                        bseDict[p.key] ??
+                        JSON.stringify(BSEDICT_ARRAY_DEFAULTS[p.key])
+                      }
+                      onChange={(e) =>
+                        setBseDict((prev) => ({
+                          ...prev,
+                          [p.key]: e.target.value,
+                        }))
+                      }
+                    />
+                  </div>
+                ))}
+              </>
+            )}
+          </>
+        )}
         <div className="field">
           <label>Reddening law</label>
           <select value={redLaw} onChange={(e) => setRedLaw(e.target.value)}>
@@ -2173,7 +2536,7 @@ export default function App() {
           <select value={atmFunc} onChange={(e) => setAtmFunc(e.target.value)}>
             {(meta?.atm_funcs ?? []).map((p) => (
               <option key={p} value={p}>
-                {p}
+                {ATM_FUNC_LABELS[p] ?? p}
               </option>
             ))}
           </select>

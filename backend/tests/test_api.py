@@ -72,6 +72,71 @@ def test_cluster_small(client):
     assert len(body["isochrone"]["color"]) > 0
 
 
+def test_meta_includes_cosmic(client):
+    r = client.get("/api/meta")
+    assert r.status_code == 200
+    body = r.json()
+    assert "cosmic" in body["evo_models"]
+    assert "merged_bb_supplement" in body["atm_funcs"]
+
+
+def _cosmic_payload(**overrides):
+    payload = {
+        "isochrone": {
+            "log_age": 10.0,
+            "aks": 0.0,
+            "distance": 4000.0,
+            "metallicity": 0.0,
+            "mass_sampling": 3,
+            "filters": ["ubv,V", "ubv,R"],
+            "evo_model": "cosmic",
+            "red_law": "cardelli",
+            "atm_func": "merged_bb_supplement",
+            "cosmic_params": {"sigma": 200.0},
+        },
+        "imf": {"preset": "kroupa_2001"},
+        "multiplicity": "resolved_dk",
+        "cluster_mass": 5000.0,
+        "mag_y_filter": "ubv,V",
+        "mag_x_filter": "ubv,R",
+        "timeout_sec": 300.0,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_cosmic_requires_multiplicity(client):
+    r = client.post("/api/cluster", json=_cosmic_payload(multiplicity="none"))
+    assert r.status_code == 400
+    assert "multiplicity" in r.json()["detail"].lower()
+
+
+def test_cosmic_rejects_unresolved_spectrum(client):
+    r = client.post(
+        "/api/cluster", json=_cosmic_payload(include_unresolved_spectrum=True)
+    )
+    assert r.status_code == 400
+    assert "unresolved" in r.json()["detail"].lower()
+
+
+def test_cosmic_notebook_uses_external_evolution(client):
+    r = client.post("/api/cluster-notebook", json=_cosmic_payload())
+    assert r.status_code == 200
+    text = r.content.decode("utf-8")
+    assert "IsochronePhotExternalEvolution" in text
+    assert "evolution.COSMIC(BSEDict=BSEDict" in text
+    assert "'sigma': 200.0" in text
+    assert "'maltsev_mode': 0" in text
+
+
+def test_cosmic_timeout_uses_15_minute_floor():
+    from app.main import _cluster_timeout_sec
+    from app.models import ClusterRequest
+
+    req = ClusterRequest(**_cosmic_payload(timeout_sec=120.0))
+    assert _cluster_timeout_sec(req) == 900.0
+
+
 def test_cluster_validation_bad_filter(client):
     payload = {
         "isochrone": {

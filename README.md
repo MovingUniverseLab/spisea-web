@@ -23,6 +23,12 @@ Code and documentation generated with support from Cursor.
   - `pysynphot` and a CDBS data tree (typically pointed to via `PYSYN_CDBS`)
   - SPISEA's evolution / atmosphere model data (`SPISEA_MODELS`)
   - SPISEA's `filt_func/` directory (`SPISEA_FILT_FUNC`, see below)
+- The **COSMIC** evolution model is optional. To use it (and edit its
+  `BSEDict` binary-evolution parameters in the UI) you must also install
+  [COSMIC](https://cosmic-popsynth.github.io/) (`pip install cosmic-popsynth`)
+  in the backend environment. COSMIC evolves binaries directly, so it requires
+  a multiplicity model; the IFMR and unresolved-spectrum options are ignored
+  when it is selected.
 
 ## Installing SPISEA
 

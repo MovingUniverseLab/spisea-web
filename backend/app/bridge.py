@@ -26,6 +26,7 @@ from app.web_filter_aliases import normalize_web_filter_obs_string
 
 from app.models import (
     AtmFunc,
+    BSEDictParams,
     ClusterFitsBatchRequest,
     ClusterRequest,
     ClusterResponse,
@@ -73,6 +74,23 @@ def normalize_isochrone_cmd_request_for_web(body: IsochroneCmdRequest) -> Isochr
     return body.model_copy(update={"isochrone": nip, "mag_y_filter": my, "mag_x_filter": mx})
 
 
+def _validate_cluster_request(req: ClusterRequest) -> None:
+    """Enforce COSMIC-specific constraints before doing expensive work."""
+    if req.isochrone.evo_model != EvoModel.cosmic:
+        return
+    if req.multiplicity == MultiplicityKind.none:
+        raise ValueError(
+            "The COSMIC evolution model evolves binaries, so it requires a "
+            "multiplicity model. Choose resolved_dk, unresolved_lu13, or "
+            "moedi_stefano."
+        )
+    if req.include_unresolved_spectrum:
+        raise ValueError(
+            "Unresolved cluster spectra are not supported with the COSMIC "
+            "evolution model."
+        )
+
+
 def clear_isochrone_cache() -> None:
     """Clear LRU isochrone cache (for tests)."""
     global _META_FILTERS_CACHE
@@ -103,16 +121,28 @@ def _iso_cache_key(ip: IsochroneParams) -> str:
         "red_law": ip.red_law.value,
         "atm_func": ip.atm_func.value,
     }
+    if ip.evo_model == EvoModel.cosmic:
+        cp = ip.cosmic_params or BSEDictParams()
+        payload["cosmic_params"] = cp.to_bse_dict()
+        payload["cosmic_keep_disrupted_companions"] = ip.cosmic_keep_disrupted_companions
     return json.dumps(payload, sort_keys=True)
 
 
-def _make_evo_model(kind: EvoModel):
+def _make_evo_model(ip: IsochroneParams):
+    kind = ip.evo_model
     if kind == EvoModel.mistv1:
         return evolution.MISTv1()
     if kind == EvoModel.merged_baraffe_pisa_ekstrom_parsec:
         return evolution.MergedBaraffePisaEkstromParsec()
     if kind == EvoModel.merged_pisa_ekstrom_parsec:
         return evolution.MergedPisaEkstromParsec()
+    if kind == EvoModel.cosmic:
+        cp = ip.cosmic_params or BSEDictParams()
+        return evolution.COSMIC(
+            BSEDict=cp.to_bse_dict(),
+            keep_disrupted_companions=ip.cosmic_keep_disrupted_companions,
+            keep_COSMIC_tables=False,
+        )
     raise ValueError(f"Unknown evo_model {kind}")
 
 
@@ -131,6 +161,8 @@ def _make_red_law(kind: RedLaw):
 def _make_atm_func(kind: AtmFunc):
     if kind == AtmFunc.merged:
         return atm.get_merged_atmosphere
+    if kind == AtmFunc.merged_bb_supplement:
+        return atm.get_merged_atmosphere_w_bb_supplement
     if kind == AtmFunc.castelli:
         return atm.get_castelli_atmosphere
     if kind == AtmFunc.phoenixv16:
@@ -226,10 +258,35 @@ def mag_column_for_filter(filt: str) -> str:
     return "m_" + syn.get_filter_col_name(filt)
 
 
+def _cosmic_atm_grid_dir(iso_dir: str) -> str:
+    """
+    COSMIC builds an atmosphere grid (not a SPISEA isochrone) keyed only by
+    AKs/distance/metallicity, so cache it in a dedicated subdirectory to avoid
+    colliding with regular IsochronePhot FITS files.
+    """
+    d = os.path.join(iso_dir, "cosmic_atm")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def _build_isochrone_uncached(ip: IsochroneParams, iso_dir: str) -> syn.IsochronePhot:
-    evo = _make_evo_model(ip.evo_model)
+    evo = _make_evo_model(ip)
     red = _make_red_law(ip.red_law)
     atm_func = _make_atm_func(ip.atm_func)
+    if ip.evo_model == EvoModel.cosmic:
+        return syn.IsochronePhotExternalEvolution(
+            ip.log_age,
+            ip.aks,
+            ip.distance,
+            metallicity=ip.metallicity,
+            evo_model=evo,
+            atm_func=atm_func,
+            red_law=red,
+            filters=ip.filters,
+            mass_sampling=ip.mass_sampling,
+            atm_grid_dir=_cosmic_atm_grid_dir(iso_dir),
+            recomp=False,
+        )
     return syn.IsochronePhot(
         ip.log_age,
         ip.aks,
@@ -255,7 +312,7 @@ def _isochrone_for_unresolved_cluster(ip: IsochroneParams, iso: syn.IsochronePho
     sl = getattr(iso, "spec_list", None)
     if sl:
         return iso
-    evo = _make_evo_model(ip.evo_model)
+    evo = _make_evo_model(ip)
     red = _make_red_law(ip.red_law)
     atm_func = _make_atm_func(ip.atm_func)
     return syn.Isochrone(
@@ -495,6 +552,7 @@ def _build_cluster_tables(
     req: ClusterRequest, iso_dir: str | None = None
 ) -> tuple[Table, Table | None]:
     req = normalize_cluster_request_for_web(req)
+    _validate_cluster_request(req)
     ip = req.isochrone
     if req.mag_y_filter not in ip.filters or req.mag_x_filter not in ip.filters:
         raise ValueError("mag_y_filter and mag_x_filter must be included in isochrone.filters")
@@ -569,6 +627,7 @@ def build_cluster_tables_fits_batch_zip(
 
 def build_cluster_response(req: ClusterRequest, iso_dir: str | None = None) -> ClusterResponse:
     req = normalize_cluster_request_for_web(req)
+    _validate_cluster_request(req)
     ip = req.isochrone
     if req.mag_y_filter not in ip.filters or req.mag_x_filter not in ip.filters:
         raise ValueError("mag_y_filter and mag_x_filter must be included in isochrone.filters")
@@ -669,12 +728,28 @@ def build_isochrone_cmd_only(body: IsochroneCmdRequest, iso_dir: str | None = No
 def build_cluster_notebook(req: ClusterRequest) -> bytes:
     """Build a Jupyter notebook with direct SPISEA calls for this run."""
     req = normalize_cluster_request_for_web(req)
+    _validate_cluster_request(req)
     ip = req.isochrone
-    evo_expr = {
-        EvoModel.mistv1: "evolution.MISTv1()",
-        EvoModel.merged_baraffe_pisa_ekstrom_parsec: "evolution.MergedBaraffePisaEkstromParsec()",
-        EvoModel.merged_pisa_ekstrom_parsec: "evolution.MergedPisaEkstromParsec()",
-    }[ip.evo_model]
+    is_cosmic = ip.evo_model == EvoModel.cosmic
+    bse_dict_lines: list[str] = []
+    if is_cosmic:
+        cp = ip.cosmic_params or BSEDictParams()
+        bse_dict_lines = [
+            f"BSEDict = {cp.to_bse_dict()!r}\n",
+            "\n",
+        ]
+        evo_expr = (
+            "evolution.COSMIC(BSEDict=BSEDict, "
+            f"keep_disrupted_companions={ip.cosmic_keep_disrupted_companions!r})"
+        )
+    else:
+        evo_expr = {
+            EvoModel.mistv1: "evolution.MISTv1()",
+            EvoModel.merged_baraffe_pisa_ekstrom_parsec: (
+                "evolution.MergedBaraffePisaEkstromParsec()"
+            ),
+            EvoModel.merged_pisa_ekstrom_parsec: "evolution.MergedPisaEkstromParsec()",
+        }[ip.evo_model]
     red_expr = {
         RedLaw.nishiyama09: "reddening.RedLawNishiyama09()",
         RedLaw.cardelli: "reddening.RedLawCardelli()",
@@ -683,6 +758,7 @@ def build_cluster_notebook(req: ClusterRequest) -> bytes:
     }[ip.red_law]
     atm_expr = {
         AtmFunc.merged: "atm.get_merged_atmosphere",
+        AtmFunc.merged_bb_supplement: "atm.get_merged_atmosphere_w_bb_supplement",
         AtmFunc.castelli: "atm.get_castelli_atmosphere",
         AtmFunc.phoenixv16: "atm.get_phoenixv16_atmosphere",
         AtmFunc.btsettl_2015: "atm.get_BTSettl_2015_atmosphere",
@@ -729,6 +805,75 @@ def build_cluster_notebook(req: ClusterRequest) -> bytes:
     elif req.ifmr == IfmrKind.n20_sukhbold:
         ifmr_code = f"ifmr.IFMR_N20_Sukhbold(seed={req.seed!r})"
 
+    if is_cosmic:
+        iso_lines = [
+            "# COSMIC uses IsochronePhotExternalEvolution (binaries evolved per-cluster)\n",
+            "iso = syn.IsochronePhotExternalEvolution(\n",
+            f"    {ip.log_age!r},\n",
+            f"    {ip.aks!r},\n",
+            f"    {ip.distance!r},\n",
+            f"    metallicity={ip.metallicity!r},\n",
+            "    evo_model=evo_model,\n",
+            "    atm_func=atm_func,\n",
+            "    red_law=red_law,\n",
+            f"    filters={ip.filters!r},\n",
+            f"    mass_sampling={int(ip.mass_sampling)!r},\n",
+            "    atm_grid_dir='atm_cosmic/',\n",
+            ")\n",
+        ]
+    else:
+        iso_lines = [
+            "iso = syn.IsochronePhot(\n",
+            f"    {ip.log_age!r},\n",
+            f"    {ip.aks!r},\n",
+            f"    {ip.distance!r},\n",
+            f"    metallicity={ip.metallicity!r},\n",
+            "    evo_model=evo_model,\n",
+            "    atm_func=atm_func,\n",
+            "    red_law=red_law,\n",
+            f"    filters={ip.filters!r},\n",
+            f"    mass_sampling={int(ip.mass_sampling)!r},\n",
+            "    verbose=False,\n",
+            ")\n",
+        ]
+
+    setup_source = (
+        [
+            f"seed = {req.seed!r}\n",
+            "\n",
+        ]
+        + bse_dict_lines
+        + [
+            f"evo_model = {evo_expr}\n",
+            f"red_law = {red_expr}\n",
+            f"atm_func = {atm_expr}\n",
+            "\n",
+            f"mult_obj = {mult_code}\n",
+            f"ifmr_obj = {ifmr_code}\n",
+            "\n",
+            f"limits = np.array({repr(lim)}, dtype=float)\n",
+            f"powers = np.array({repr(powv)}, dtype=float)\n",
+            "\n",
+            "imf_obj = imf.IMF_broken_powerlaw(limits, powers, multiplicity=mult_obj)\n",
+            "imf_obj.rng = np.random.default_rng(seed)\n",
+            "\n",
+        ]
+        + iso_lines
+        + [
+            "\n",
+            "cluster = syn.ResolvedCluster(\n",
+            "    iso,\n",
+            "    imf_obj,\n",
+            f"    {req.cluster_mass!r},\n",
+            "    ifmr=ifmr_obj,\n",
+            "    verbose=False,\n",
+            "    seed=seed,\n",
+            ")\n",
+            "stars = cluster.star_systems\n",
+            'print("systems returned:", len(stars))\n',
+        ]
+    )
+
     nb = {
         "cells": [
             {
@@ -759,46 +904,7 @@ def build_cluster_notebook(req: ClusterRequest) -> bytes:
                 "execution_count": None,
                 "metadata": {},
                 "outputs": [],
-                "source": [
-                    f"seed = {req.seed!r}\n",
-                    "\n",
-                    f"evo_model = {evo_expr}\n",
-                    f"red_law = {red_expr}\n",
-                    f"atm_func = {atm_expr}\n",
-                    "\n",
-                    f"mult_obj = {mult_code}\n",
-                    f"ifmr_obj = {ifmr_code}\n",
-                    "\n",
-                    f"limits = np.array({repr(lim)}, dtype=float)\n",
-                    f"powers = np.array({repr(powv)}, dtype=float)\n",
-                    "\n",
-                    "imf_obj = imf.IMF_broken_powerlaw(limits, powers, multiplicity=mult_obj)\n",
-                    "imf_obj.rng = np.random.default_rng(seed)\n",
-                    "\n",
-                    "iso = syn.IsochronePhot(\n",
-                    f"    {ip.log_age!r},\n",
-                    f"    {ip.aks!r},\n",
-                    f"    {ip.distance!r},\n",
-                    f"    metallicity={ip.metallicity!r},\n",
-                    "    evo_model=evo_model,\n",
-                    "    atm_func=atm_func,\n",
-                    "    red_law=red_law,\n",
-                    f"    filters={ip.filters!r},\n",
-                    f"    mass_sampling={int(ip.mass_sampling)!r},\n",
-                    "    verbose=False,\n",
-                    ")\n",
-                    "\n",
-                    "cluster = syn.ResolvedCluster(\n",
-                    "    iso,\n",
-                    "    imf_obj,\n",
-                    f"    {req.cluster_mass!r},\n",
-                    "    ifmr=ifmr_obj,\n",
-                    "    verbose=False,\n",
-                    "    seed=seed,\n",
-                    ")\n",
-                    "stars = cluster.star_systems\n",
-                    "print(\"systems returned:\", len(stars))\n",
-                ],
+                "source": setup_source,
             },
             {
                 "cell_type": "code",
