@@ -9,6 +9,9 @@ This repository is a thin client around the SPISEA Python package. It does not
 modify or vendor SPISEA — `spisea` must be importable in the Python
 environment that runs the backend.
 
+Originally created for Dan Weisz's Stellar Pops class. 
+Code and documentation generated with support from Cursor.
+
 ## Requirements
 
 - **Python 3.10+** (the backend uses PEP 604 union syntax such as
