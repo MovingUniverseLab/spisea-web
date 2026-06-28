@@ -1,0 +1,42 @@
+# Ingress exposing SPISEA Web to the web.
+#
+# Substitutions:
+#   <NAMESPACE>     SPIN namespace
+#   <ENVIRONMENT>   "production" or "development"
+#
+# The generated SPIN hostname is:
+#   <ingress-name>.<namespace>.<environment>.svc.spin.nersc.org   (.org, not .gov)
+#
+# IMPORTANT: COSMIC cluster runs can take up to 900s (see _COSMIC_TIMEOUT_SEC
+# in backend/app/main.py). The default nginx ingress timeout is ~60s, so the
+# proxy-*-timeout annotations below are required to avoid 504s on long runs.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: spisea-web
+  namespace: <NAMESPACE>
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "900"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "900"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "900"
+    # Cluster-table FITS downloads can be large; raise the body size cap.
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: spisea-web.<NAMESPACE>.<ENVIRONMENT>.svc.spin.nersc.org
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: spisea-web
+                port:
+                  number: 8000
+  # For a custom DNS name + HTTPS, CNAME it to the host above, create a TLS
+  # secret (Storage -> Secrets -> TLS Certificate), then add a tls block:
+  # tls:
+  #   - hosts:
+  #       - <custom-dns-name>
+  #     secretName: spisea-web-tls

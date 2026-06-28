@@ -1,0 +1,114 @@
+# Reference Deployment for SPISEA Web on NERSC SPIN.
+#
+# This is a template: replace every <PLACEHOLDER> before applying. You can
+# `kubectl apply -f` this in your namespace, or recreate the equivalent
+# settings through the Rancher UI (Workloads -> Create -> Deployment).
+#
+# Required substitutions:
+#   <PROJECT>     NERSC/registry project, e.g. m1234
+#   <NAMESPACE>   SPIN namespace this lives in
+#   <TAG>         image tag you pushed, e.g. v1
+#   <NERSC_UID>   your numeric NERSC user id   (required for CFS mounts)
+#   <NERSC_GID>   numeric id of a group you belong to (fsGroup)
+#   CFS paths     the SPISEA checkout + data trees on /global/cfs/...
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spisea-web
+  namespace: <NAMESPACE>
+  labels:
+    app: spisea-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spisea-web
+  template:
+    metadata:
+      labels:
+        app: spisea-web
+    spec:
+      # Pull from the NERSC registry (auth required even for public images).
+      imagePullSecrets:
+        - name: registry-nersc
+      securityContext:
+        # SPIN requires NGF/CFS-mounted workloads to run as your NERSC UID/GID.
+        runAsUser: <NERSC_UID>
+        runAsGroup: <NERSC_GID>
+        fsGroup: <NERSC_GID>
+      containers:
+        # Do NOT rename this away from container-0 in the Rancher UI (UI bug).
+        - name: container-0
+          image: registry.nersc.gov/<PROJECT>/<NAMESPACE>/spisea-web:<TAG>
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            # SPISEA source checkout (added to PYTHONPATH by the entrypoint).
+            - name: SPISEA_SRC
+              value: /spisea
+            # pysynphot CDBS data tree.
+            - name: PYSYN_CDBS
+              value: /data/cdbs
+            # SPISEA evolution/atmosphere model tree.
+            - name: SPISEA_MODELS
+              value: /data/models
+            # Optional: only needed if filt_func/ is not next to the checkout.
+            # - name: SPISEA_FILT_FUNC
+            #   value: /data/filt_func
+            # Writable isochrone cache (NFS PVC below, NOT read-only CFS).
+            - name: SPISEA_WEB_ISO_DIR
+              value: /cache/iso
+            - name: SPISEA_WEB_STATIC_DIR
+              value: /app/static
+          resources:
+            # SPISEA is CPU/memory heavy; backend thread pool is max_workers=2.
+            requests:
+              cpu: "2"
+              memory: 8Gi
+            limits:
+              cpu: "8"
+              memory: 16Gi
+          securityContext:
+            # SPIN: drop everything, add only what NGF-mounted workloads allow.
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+          volumeMounts:
+            - name: spisea-src
+              mountPath: /spisea
+              readOnly: true
+            - name: spisea-data
+              mountPath: /data
+              readOnly: true
+            - name: iso-cache
+              mountPath: /cache/iso
+      volumes:
+        # SPISEA checkout on CFS (must include the spisea/ package + filt_func/).
+        - name: spisea-src
+          hostPath:
+            path: /global/cfs/cdirs/<PROJECT>/spisea-web/SPISEA
+            type: Directory
+        # CDBS + model data trees on CFS.
+        - name: spisea-data
+          hostPath:
+            path: /global/cfs/cdirs/<PROJECT>/spisea-web/data
+            type: Directory
+        # Fast writable cache for IsochronePhot FITS files.
+        - name: iso-cache
+          persistentVolumeClaim:
+            claimName: spisea-web-iso-cache
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spisea-web-iso-cache
+  namespace: <NAMESPACE>
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: nfs-client-vast
+  resources:
+    requests:
+      storage: 5Gi

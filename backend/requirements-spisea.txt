@@ -1,0 +1,17 @@
+# Scientific dependencies needed to run SPISEA inside the container.
+#
+# SPISEA itself is NOT installed here: in the SPIN deployment its source tree
+# is bind-mounted from CFS and added to PYTHONPATH (see docker-entrypoint.sh).
+# These are the packages SPISEA's setup.cfg declares under install_requires,
+# plus COSMIC for the binary-evolution (COSMIC) evo model.
+
+# SPISEA install_requires (astropy/SPISEA setup.cfg)
+numpy
+scipy
+astropy
+matplotlib
+pysynphot
+
+# COSMIC evolution model (cosmic-popsynth). Pulls in its own numpy/scipy/
+# pandas/h5py stack; required only because COSMIC support is enabled.
+cosmic-popsynth

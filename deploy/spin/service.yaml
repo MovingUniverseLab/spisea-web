@@ -1,0 +1,19 @@
+# ClusterIP Service fronting the SPISEA Web deployment.
+# An Ingress (ingress.yaml) must target this Service; SPIN requires a
+# ClusterIP port to exist before an Ingress can route to it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: spisea-web
+  namespace: <NAMESPACE>
+  labels:
+    app: spisea-web
+spec:
+  type: ClusterIP
+  selector:
+    app: spisea-web
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
