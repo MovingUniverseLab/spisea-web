@@ -77,6 +77,7 @@ The API listens on `http://127.0.0.1:8000` and exposes `/api/meta`,
 | `SPISEA_MODELS`        | SPISEA evolution/atmosphere model directory.                  |
 | `SPISEA_WEB_ISO_DIR`   | Where the backend caches `IsochronePhot` FITS files.          |
 | `SPISEA_WEB_CDBS_FILTER_MAX` | Cap on CDBS throughput files enumerated for filter list. |
+| `SPISEA_WEB_STATIC_DIR` | Directory of the built frontend the backend serves at `/` (production only; defaults to `/app/static`). |
 
 ### Tests
 
@@ -123,6 +124,91 @@ spisea-web/
   frontend/           React + Vite + TS SPA
     src/App.tsx       Main UI (CMD, mass function, spectrum panels)
     vite.config.ts    Dev proxy to the backend
+```
+
+## Deploying on NERSC SPIN
+
+In production the app runs as a **single container**: the FastAPI backend
+serves both the built frontend (at `/`) and the `/api/*` routes, so no separate
+web server is needed. SPISEA and its data are **bind-mounted from CFS** rather
+than baked into the image, and COSMIC is installed in the image.
+
+Deployment files in this repo:
+
+| File | Purpose |
+| ---- | ------- |
+| `Dockerfile` | Multi-stage build: Vite build, then a Python runtime that serves static assets + the API. |
+| `docker-entrypoint.sh` | Adds the mounted SPISEA checkout (`SPISEA_SRC`, default `/spisea`) to `PYTHONPATH` and ensures the cache dir exists. |
+| `backend/requirements-spisea.txt` | SPISEA's scientific dependencies + `cosmic-popsynth` (SPISEA source itself comes from CFS). |
+| `.dockerignore` | Keeps build context small. |
+| `deploy/spin/*.yaml` | Reference Deployment / Service / Ingress manifests (templates with `<PLACEHOLDER>`s). |
+
+### Prerequisites
+
+- A NERSC account with your project visible in SPIN, plus completed SpinUp
+  training and access to `registry.nersc.gov`.
+- A SPISEA checkout and its data trees staged on CFS, for example:
+
+```
+/global/cfs/cdirs/<PROJECT>/spisea-web/
+  SPISEA/        # full SPISEA git checkout (spisea/ package + filt_func/)
+  data/cdbs/     # -> PYSYN_CDBS=/data/cdbs
+  data/models/   # -> SPISEA_MODELS=/data/models
+```
+
+Ensure the directories are traversable (`o+x` from root to the mount point) so
+SPIN can bind-mount them.
+
+### 1. Build and push the image
+
+From a NERSC login node (or anywhere with the NERSC registry):
+
+```bash
+TAG="registry.nersc.gov/<PROJECT>/<NAMESPACE>/spisea-web:v1"
+podman-hpc build -t "$TAG" .      # or: docker build -t "$TAG" .
+podman-hpc push "$TAG"
+```
+
+### 2. Deploy in Rancher
+
+Log in to <https://rancher2.spin.nersc.gov/>, pick the development or production
+cluster, and create/select a namespace in your project. Then either:
+
+- **Apply the manifests** in `deploy/spin/` after replacing every
+  `<PLACEHOLDER>` (image, namespace, NERSC UID/GID, CFS paths), or
+- **Recreate the equivalent settings in the Rancher UI** (Workloads → Create →
+  Deployment), using `deploy/spin/deployment.yaml` as the checklist.
+
+Key SPIN requirements baked into the manifests:
+
+- **Pull secret** `registry-nersc` (required even for public images).
+- **Container name** must stay `container-0` (renaming triggers a Rancher UI bug).
+- **Security context:** drop `ALL` capabilities, add back only `NET_BIND_SERVICE`;
+  set `runAsUser`/`runAsGroup`/`fsGroup` to your NERSC UID/GID (required for the
+  CFS mounts).
+- **Storage:** read-only CFS bind-mounts for the SPISEA checkout and data, plus
+  a writable `nfs-client-vast` PVC for `SPISEA_WEB_ISO_DIR`.
+
+### 3. Expose it
+
+Create a `ClusterIP` service on port 8000 (`deploy/spin/service.yaml`) and an
+nginx Ingress (`deploy/spin/ingress.yaml`). The generated host is
+`<ingress>.<namespace>.<environment>.svc.spin.nersc.org` (note `.org`).
+
+The Ingress sets `proxy-read/send/connect-timeout: "900"` because COSMIC cluster
+runs can take up to 900s (see `_COSMIC_TIMEOUT_SEC` in `backend/app/main.py`);
+without this, long runs return **504 Gateway Timeout**. For a public HTTPS URL,
+CNAME a custom domain to the generated host and attach a TLS certificate secret
+to the Ingress.
+
+### Verifying
+
+Use **Execute shell** on the pod in Rancher:
+
+```bash
+python -c "import spisea; print(spisea.__file__)"
+echo "$PYSYN_CDBS $SPISEA_MODELS"
+curl -s http://127.0.0.1:8000/api/meta | head
 ```
 
 ## License

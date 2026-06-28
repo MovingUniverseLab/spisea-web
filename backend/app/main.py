@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
 
 from app.bridge import (
     build_cluster_notebook,
@@ -149,3 +151,10 @@ async def post_isochrone_cmd(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # pragma: no cover - passthrough for runtime debugging
         raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
+
+
+# Serve the built frontend (production). Mounted last so it does not shadow the
+# /api/* routes registered above. ``html=True`` makes "/" return index.html.
+_static_dir = os.environ.get("SPISEA_WEB_STATIC_DIR", "/app/static")
+if os.path.isdir(_static_dir):
+    app.mount("/", StaticFiles(directory=_static_dir, html=True), name="static")
